@@ -66,7 +66,7 @@ typedef struct _nyx_config
 	//====================================================
 	u32 ums_emmc_rw;
 	u32 jc_disable;
-	//u32 jc_force_right;
+	u32 jc_force_right;
 	u32 show_fps;
 	u32 bpmp_clock;
 	u32 train_mode;

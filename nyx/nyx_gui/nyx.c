@@ -335,8 +335,8 @@ skip_main_cfg_parse:
 					n_cfg.ums_emmc_rw    = atoi(kv->val) == 1;
 				else if (!strcmp("jcdisable",    kv->key))
 					n_cfg.jc_disable     = atoi(kv->val) == 1;
-				/* else if (!strcmp("jcforceright", kv->key))
-					n_cfg.jc_force_right = atoi(kv->val) == 1; */
+				else if (!strcmp("jcforceright", kv->key))
+					n_cfg.jc_force_right = atoi(kv->val) == 1;
 				else if (!strcmp("showfps", kv->key))
 					n_cfg.show_fps       = atoi(kv->val);
 				else if (!strcmp("bpmpclock",    kv->key))
