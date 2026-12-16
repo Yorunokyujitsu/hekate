@@ -34,7 +34,7 @@
 #define CLOCK_YEARLIST "2026년\n2027년\n2028년\n2029년\n2030년\n2031년\n2032년\n2033년\n2034년\n2035년\n2036년"
 
 static lv_obj_t *autoboot_btn;
-static lv_obj_t *dramtrain_btn;
+//static lv_obj_t *dramtrain_btn;
 
 static bool ini_changes_made = false;
 static bool nyx_changes_made = false;
@@ -1417,11 +1417,11 @@ static lv_res_t _toggle_cfg_action(lv_obj_t *btn, bool state)
 	return LV_RES_OK;
 }
 
-static lv_res_t _train_mode_action(lv_obj_t *btn)
+/*static lv_res_t _train_mode_action(lv_obj_t *btn)
 {
 	n_cfg.train_mode = !n_cfg.train_mode;
 	return _toggle_cfg_action(btn, n_cfg.train_mode);
-}
+}*/
 
 static lv_res_t _show_fps_action(lv_obj_t *btn)
 {
@@ -1454,7 +1454,7 @@ static lv_obj_t *_create_adv_toggle(lv_obj_t *parent, const char *text, lv_actio
 	return btn;
 }
 
-static lv_obj_t *_create_adv_button(lv_obj_t *parent, const char *text, lv_action_t action)
+/*static lv_obj_t *_create_adv_button(lv_obj_t *parent, const char *text, lv_action_t action)
 {
 	lv_obj_t *btn = lv_btn_create(parent, NULL);
 
@@ -1468,7 +1468,7 @@ static lv_obj_t *_create_adv_button(lv_obj_t *parent, const char *text, lv_actio
 	lv_btn_set_action(btn, LV_BTN_ACTION_CLICK, action);
 
 	return btn;
-}
+}*/
 
 static lv_obj_t *_create_adv_cont(lv_obj_t *parent, lv_style_t *style)
 {
@@ -1522,7 +1522,7 @@ static void _create_adv_hint(lv_obj_t *parent, lv_obj_t *base, const char *text,
 	lv_obj_align(label, base, LV_ALIGN_OUT_BOTTOM_LEFT, 0, y);
 }
 
-static const u8 bpmp_clock_opt_vals[] = { 5, 4, 3, 2, 1, 6 };
+/*static const u8 bpmp_clock_opt_vals[] = { 5, 4, 3, 2, 1, 6 };
 
 static lv_res_t _bpmp_clock_action(lv_obj_t *ddlist)
 {
@@ -1534,7 +1534,7 @@ static lv_res_t _bpmp_clock_action(lv_obj_t *ddlist)
 	create_nyx_config_entry(false);
 
 	return LV_RES_OK;
-}
+}*/
 
 static const u8 sd_oc_opt_vals[] = { 0, 1, 2, 3, 4, 5 };
 
