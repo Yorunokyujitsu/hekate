@@ -150,6 +150,10 @@ int create_config_entry()
 	itoa(h_cfg.display_rate, lbuf, 10);
 	f_puts(lbuf, &fp);
 
+	f_puts("\nsdoverclock=", &fp);
+	itoa(h_cfg.sd_overclock, lbuf, 10);
+	f_puts(lbuf, &fp);
+
 	f_puts("\n", &fp);
 
 	if (ini_found)

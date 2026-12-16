@@ -1536,6 +1536,20 @@ static lv_res_t _bpmp_clock_action(lv_obj_t *ddlist)
 	return LV_RES_OK;
 }
 
+static const u8 sd_oc_opt_vals[] = { 0, 1, 2, 3, 4, 5 };
+
+static lv_res_t _sd_oc_action(lv_obj_t *ddlist)
+{
+	u32 idx = lv_ddlist_get_selected(ddlist);
+	if (idx >= sizeof(sd_oc_opt_vals))
+		idx = 0;
+
+	h_cfg.sd_overclock = sd_oc_opt_vals[idx];
+	create_config_entry();
+
+	return LV_RES_OK;
+}
+
 static lv_res_t _display_timing_action(lv_obj_t *btn)
 {
 	static const char *mbox_btn_map[] = { "\251", "\222확인", "\251", "" };
@@ -1670,10 +1684,11 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 
 	lv_obj_t *label_sep;
 	lv_obj_t *h1 = _create_adv_cont(win, &h_style);
-	lv_obj_t *line_sep = _create_adv_header(h1, &label_sep, SYMBOL_CHIP"  DRAM", line_pp);
+	//lv_obj_t *line_sep = _create_adv_header(h1, &label_sep, SYMBOL_CHIP"  DRAM", line_pp);
+	lv_obj_t *line_sep = _create_adv_header(h1, &label_sep, "Ｂ  FPS "SYMBOL_DOT" 디스플레이 주사율 "SYMBOL_DOT" 타이밍 측정", line_pp);
 
 	// DRAM training on/off. Mariko only
-	bool invalid_8gb_mode = h_cfg.t210b01 && (fuse_read_dramid(true) != fuse_read_dramid(false)) && !is_8gb_case();
+	/*bool invalid_8gb_mode = h_cfg.t210b01 && (fuse_read_dramid(true) != fuse_read_dramid(false)) && !is_8gb_case();
 	lv_obj_t *btn_train = invalid_8gb_mode ?
 		_create_adv_button(h1, SYMBOL_REFRESH" 4GB RAM 모드로 복원", _info_button_action) :
 		_create_adv_toggle(h1, SYMBOL_MODULES_ALT" DRAM 트레이닝 #008EED    ON#", _train_mode_action, n_cfg.train_mode);
@@ -1694,12 +1709,9 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 		"#FFBA00 안내#: #FF8000 콘솔이 멈추거나 부팅되지 않는 경우 비활성화하세요.#" :
 		"Ｈ 부팅 시 #C7EA46 DRAM#을 #C7EA46 1600 MHz#로 트레이닝합니다.\n"
 		"#FFBA00 안내#: 이 본체의 #C7EA46 DRAM#은 #C7EA46 Minerva#에 의해 자동으로 트레이닝됩니다.";
-	_create_adv_hint(h1, btn_train, dram_hint, LV_DPI / 3);
+	_create_adv_hint(h1, btn_train, dram_hint, LV_DPI / 3);*/
 
 	// Create FPS, Display container
-	line_sep = _create_adv_section(
-	h1, label_sep, line_sep, "Ｂ  FPS "SYMBOL_DOT" 디스플레이 주사율 "SYMBOL_DOT" 타이밍 측정", LV_DPI * 5 / 2 + 6);
-
 	lv_obj_t *btn_fps = _create_adv_toggle(
 	h1, SYMBOL_REFRESH" FPS #008EED    ON#",
 	_show_fps_action, n_cfg.show_fps);
@@ -1725,8 +1737,59 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 		"#FFBA00 안내#: 60 Hz 초과 주사율은 일부 기기에서 지원되지 않을 수 있습니다.\n"
 		"#FFBA00 테스트#: 실제 디스플레이 패널이 아닌 컨트롤러의 프레임 타이밍을 측정합니다.", LV_DPI / 3);
 
-	// Create BPMP container
+	line_sep = _create_adv_section(h1, label_sep, line_sep, SYMBOL_DIRECTORY"  Filebrowser", LV_DPI * 3);
+
+	lv_obj_t *btn_fb = _create_adv_toggle(
+	h1, SYMBOL_SD" 파일 탐색기 #008EED    ON#",
+	_show_fb_action, !n_cfg.rcm_button);
+	lv_obj_align(btn_fb, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, 35);
+
+	_create_adv_hint(h1, btn_fb,
+		"Ｈ 부팅 시 #C7EA46 RCM# 버튼을 #C7EA46 파일 탐색기#로 변경합니다.\n"
+		"#FFBA00 안내#: #C7EA46 Mariko# 기기는 #FF8000 RCM# 버튼을 사용할 수 없으므로 #008EED ON#을 권장합니다.", LV_DPI / 3);
+
+	// Create Overclock container
 	lv_obj_t *h2 = _create_adv_cont(win, &h_style);
+	line_sep = _create_adv_header(h2, &label_sep, SYMBOL_CHARGE"  오버클럭", line_pp);
+
+	lv_obj_t *label_sd_oc = lv_label_create(h2, NULL);
+	lv_label_set_static_text(label_sd_oc, SYMBOL_LIST" SD Card 오버클럭");
+	lv_obj_set_style(label_sd_oc, lv_theme_get_current()->label.prim);
+	lv_obj_align(label_sd_oc, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, LV_DPI / 2);
+
+	lv_obj_t *ddlist_sd_oc = lv_ddlist_create(h2, NULL);
+	lv_ddlist_set_draw_arrow(ddlist_sd_oc, true);
+	lv_obj_set_top(ddlist_sd_oc, true);
+	// Widen the box to prevent clipping
+	lv_ddlist_set_options(ddlist_sd_oc,
+		"기본 클럭    \n"
+		"SDR125\n"
+		"SDR142\n"
+		"SDR166\n"
+		"SDR200\n"
+		"DDR208");
+
+
+	u32 sd_sel = 0;
+	for (u32 i = 0; i < sizeof(sd_oc_opt_vals); i++)
+	{
+		if (sd_oc_opt_vals[i] == h_cfg.sd_overclock)
+		{
+			sd_sel = i;
+			break;
+		}
+	}
+	lv_ddlist_set_selected(ddlist_sd_oc, sd_sel);
+	lv_obj_align(ddlist_sd_oc, label_sd_oc, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 1, 0);
+	lv_ddlist_set_action(ddlist_sd_oc, _sd_oc_action);
+
+	_create_adv_hint(h2, label_sd_oc,
+		"Ｈ 부팅 시 #C7EA46 SD Card 오버클럭#을 적용합니다.\n"
+		"#00DDFF 기본#: SDR104\n"
+		"#FFBA00 안내#: #FF8000 시험적# 기능이며, #FF3C28 불안정#할 수 있으므로 사용에 주의하세요.", LV_DPI / 2);
+
+	// Create BPMP container
+	/*lv_obj_t *h2 = _create_adv_cont(win, &h_style);
 	line_sep = _create_adv_header(h2, &label_sep, SYMBOL_CHARGE"  BPMP", line_pp);
 
 	lv_obj_t *label_bpmp = lv_label_create(h2, NULL);
@@ -1766,14 +1829,14 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 	// Create Filebrowser container
 	line_sep = _create_adv_section(h2, label_sep, line_sep, SYMBOL_DIRECTORY"  Filebrowser", LV_DPI * 3);
 
-	lv_obj_t *btn_fb = _create_adv_toggle(
+	lv_obj_t *btn_fbs = _create_adv_toggle(
 	h2, SYMBOL_SD" 파일 탐색기 #008EED    ON#",
 	_show_fb_action, !n_cfg.rcm_button);
-	lv_obj_align(btn_fb, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, 35);
+	lv_obj_align(btn_fbs, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, 35);
 
-	_create_adv_hint(h2, btn_fb,
+	_create_adv_hint(h2, btn_fbs,
 		"Ｈ 부팅 시 #C7EA46 RCM# 버튼을 #C7EA46 파일 탐색기#로 변경합니다.\n"
-		"#FFBA00 안내#: #C7EA46 Mariko# 기기는 #FF8000 RCM# 버튼을 사용할 수 없으므로 #008EED ON#을 권장합니다.", LV_DPI / 3);
+		"#FFBA00 안내#: #C7EA46 Mariko# 기기는 #FF8000 RCM# 버튼을 사용할 수 없으므로 #008EED ON#을 권장합니다.", LV_DPI / 3);*/
 
 	lv_obj_align(h2, h1, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI / 2, 0);
 
