@@ -20,6 +20,7 @@
 
 #include "gui.h"
 #include "gui_info.h"
+#include "gui_bgm.h"
 #include "../config.h"
 #include <libs/lvgl/lv_themes/lv_theme_hekate.h>
 #include <libs/lvgl/lvgl.h>
@@ -278,6 +279,8 @@ typedef struct _color_test_ctxt
 	lv_obj_t *button;
 	lv_obj_t *hue_slider;
 	lv_obj_t *hue_label;
+	lv_obj_t *bgm_slider;
+	lv_obj_t *bgm_label;
 
 	lv_obj_t *r_slider;
 	lv_obj_t *r_label;
@@ -373,6 +376,7 @@ static void _show_new_nyx_color(bool update_bg)
 		lv_slider_set_style(color_test.r_slider,   LV_SLIDER_STYLE_BG, &slider_bg);
 		lv_slider_set_style(color_test.g_slider,   LV_SLIDER_STYLE_BG, &slider_bg);
 		lv_slider_set_style(color_test.b_slider,   LV_SLIDER_STYLE_BG, &slider_bg);
+		lv_slider_set_style(color_test.bgm_slider, LV_SLIDER_STYLE_BG, &slider_bg);
 	}
 	else
 	{
@@ -390,6 +394,7 @@ static void _show_new_nyx_color(bool update_bg)
 		lv_slider_set_style(color_test.r_slider,   LV_SLIDER_STYLE_KNOB, &slider_knb);
 		lv_slider_set_style(color_test.g_slider,   LV_SLIDER_STYLE_KNOB, &slider_knb);
 		lv_slider_set_style(color_test.b_slider,   LV_SLIDER_STYLE_KNOB, &slider_knb);
+		lv_slider_set_style(color_test.bgm_slider, LV_SLIDER_STYLE_KNOB, &slider_knb);
 
 		static lv_style_t slider_ind;
 		lv_style_copy(&slider_ind, lv_slider_get_style(color_test.slider, LV_SLIDER_STYLE_INDIC));
@@ -400,9 +405,23 @@ static void _show_new_nyx_color(bool update_bg)
 		lv_slider_set_style(color_test.r_slider,   LV_SLIDER_STYLE_INDIC, &slider_ind);
 		lv_slider_set_style(color_test.g_slider,   LV_SLIDER_STYLE_INDIC, &slider_ind);
 		lv_slider_set_style(color_test.b_slider,   LV_SLIDER_STYLE_INDIC, &slider_ind);
+		lv_slider_set_style(color_test.bgm_slider, LV_SLIDER_STYLE_INDIC, &slider_ind);
 	}
 
 	lv_btn_set_style(color_test.button, LV_BTN_STATE_TGL_PR, &btn_tgl_pr_test);
+}
+
+static lv_res_t _slider_bgm_volume_action(lv_obj_t *slider)
+{
+	u32 volume = lv_slider_get_value(slider);
+	if (volume != n_cfg.bgm_volume)
+	{
+		bgm_set_volume(volume);
+		char txt[8];
+		s_printf(txt, "%d%%", n_cfg.bgm_volume);
+		lv_label_set_text(color_test.bgm_label, txt);
+	}
+	return LV_RES_OK;
 }
 
 static lv_res_t _slider_hue_action(lv_obj_t *slider)
@@ -541,7 +560,7 @@ static const u16 theme_colors[18] = {
 
 lv_res_t _create_window_nyx_colors(lv_obj_t *btn)
 {
-	lv_obj_t *win = nyx_create_standard_window(SYMBOL_HINT"  테마 색상 & 화면 밝기", NULL);
+	lv_obj_t *win = nyx_create_standard_window(SYMBOL_HINT"  테마 & 밝기 & BGM", NULL);
 	if (close_btn)
 	{
 		lv_obj_del(close_btn);
@@ -706,14 +725,26 @@ lv_res_t _create_window_nyx_colors(lv_obj_t *btn)
 	lv_obj_align(backlight_slider, backlight_text, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 21);
 	color_test.slider = backlight_slider;
 
-	// Create Theme image info.
-	lv_obj_t *tp_txt = lv_label_create(win, NULL);
-	lv_label_set_static_text(tp_txt, "배경 & 프로필 이미지 경로:");
-	lv_obj_align(tp_txt, b_text_label, LV_ALIGN_OUT_BOTTOM_LEFT, 65, LV_DPI * 2 / 7);
+	// BGM volume, alongside the existing screen brightness control.
+	lv_obj_t *bgm_text = lv_label_create(win, NULL);
+	lv_label_set_static_text(bgm_text, "BGM 볼륨:");
+	lv_obj_align(bgm_text, backlight_text, LV_ALIGN_IN_TOP_LEFT,
+		lv_obj_get_width(backlight_slider) + LV_DPI, 0);
 
-	lv_obj_t *lbl_image = lv_label_create(win, NULL);
-	lv_label_set_static_text(lbl_image, "bootloader/res/background, profile.bmp");
-	lv_obj_align(lbl_image, tp_txt, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 21);
+	lv_obj_t *bgm_slider = lv_slider_create(win, NULL);
+	lv_obj_set_width(bgm_slider, LV_DPI * 17 / 4);
+	lv_obj_set_height(bgm_slider, LV_DPI * 3.5 / 10);
+	lv_slider_set_range(bgm_slider, 0, 100);
+	lv_slider_set_value(bgm_slider, MIN(n_cfg.bgm_volume, 100u));
+	lv_obj_align(bgm_slider, bgm_text, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 21);
+	color_test.bgm_slider = bgm_slider;
+
+	lv_obj_t *bgm_label = lv_label_create(win, NULL);
+	s_printf(txt, "%d%%", MIN(n_cfg.bgm_volume, 100u));
+	lv_label_set_text(bgm_label, txt);
+	lv_obj_align(bgm_label, bgm_slider, LV_ALIGN_OUT_RIGHT_MID, LV_DPI * 24 / 100, 0);
+	color_test.bgm_label = bgm_label;
+	lv_slider_set_action(bgm_slider, _slider_bgm_volume_action);
 
 	// Create sample text.
 	lv_obj_t *h2 = lv_cont_create(win, NULL);

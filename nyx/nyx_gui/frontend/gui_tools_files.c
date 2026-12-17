@@ -23,6 +23,7 @@
 #include "gui.h"
 #include "gui_tools.h"
 #include "gui_tools_files.h"
+#include "gui_bgm.h"
 
 #define FM_PATH_SIZE     1024
 #define FM_NAME_SIZE     256
@@ -151,6 +152,38 @@ static char fm_image_next_name[FM_NAME_SIZE] = "";
 
 static lv_task_t *fm_image_cache_task = NULL;
 static u32 fm_image_cache_generation = 0;
+
+// WAV player
+static struct
+{
+	lv_obj_t *bg;
+	lv_obj_t *slider;
+	lv_obj_t *volume_label;
+	lv_obj_t *progress;
+	lv_obj_t *time_label;
+	lv_task_t *task;
+	FIL *fp;
+	u8 *raw;
+	s16 *pcm;
+	wav_info_t info;
+	char path[FM_PATH_SIZE];
+	u32 frame_size;
+	u32 half_frames;
+	u32 remaining;
+	u32 pending;
+	u32 half_data_frames[2];
+	u32 next_half;
+	u32 played_frames;
+	u32 last_second;
+	u32 stall_since;
+	bool waiting_dma;
+	bool stop_requested;
+	bool bgm_requested;
+	bool bgm_paused;
+	bool audio_started;
+} fm_player;
+
+static int fm_player_volume = 30;
 
 // Keyboard / message box
 static lv_obj_t *fm_kb = NULL;
@@ -1402,6 +1435,608 @@ static bool _fm_is_text(const char *name)
 	return false;
 }
 
+// WAV player: PCM streaming using the existing BDK audio driver.
+static bool _fm_is_wav(const char *name)
+{
+	return _fm_ext_is(name, "wav");
+}
+
+static u16 _fm_wav_le16(const u8 *p)
+{
+	return (u16)p[0] | ((u16)p[1] << 8);
+}
+
+static bool _fm_wav_read(FIL *fp, void *buf, UINT size)
+{
+	UINT got = 0;
+	return f_read(fp, buf, size, &got) == FR_OK && got == size;
+}
+
+// Convert to native stereo PCM without baking volume into each DMA chunk.
+static void _fm_wav_convert(const u8 *raw, s16 *pcm, u32 frames, const wav_info_t *info)
+{
+	for (u32 i = 0; i < frames; i++)
+	{
+		const u8 *p = raw + i * info->channels * (info->bits / 8);
+		s32 l, r;
+
+		if (info->bits == 16)
+		{
+			l = (s16)_fm_wav_le16(p);
+			r = info->channels == 1 ? l : (s16)_fm_wav_le16(p + 2);
+		}
+		else
+		{
+			l = ((s32)p[0] - 128) * 256;
+			r = info->channels == 1 ? l : ((s32)p[1] - 128) * 256;
+		}
+
+		pcm[i * 2] = (s16)l;
+		pcm[i * 2 + 1] = (s16)r;
+	}
+}
+
+// Read ahead while the DMA is still playing the previously primed halves.
+static bool _fm_player_read_pcm(s16 *pcm, u32 *frames)
+{
+	u32 size = MIN(fm_player.remaining, fm_player.half_frames * fm_player.frame_size);
+	*frames = size / fm_player.frame_size;
+	if (!size)
+		return true;
+
+	if (fm_player.info.bits == 16 && fm_player.info.channels == 2)
+	{
+		if (!_fm_wav_read(fm_player.fp, pcm, size))
+			return false;
+	}
+	else
+	{
+		if (!_fm_wav_read(fm_player.fp, fm_player.raw, size))
+			return false;
+		_fm_wav_convert(fm_player.raw, pcm, *frames, &fm_player.info);
+	}
+
+	fm_player.remaining -= size;
+	return true;
+}
+
+static void _fm_player_update_volume(void)
+{
+	if (!fm_player.volume_label)
+		return;
+
+	char text[32];
+	s_printf(text, "%d%%", fm_player_volume);
+	lv_label_set_text(fm_player.volume_label, text);
+	lv_obj_align(fm_player.volume_label, NULL, LV_ALIGN_IN_TOP_RIGHT, 0, 0);
+}
+
+static lv_res_t _fm_player_slider_action(lv_obj_t *slider)
+{
+	fm_player_volume = lv_slider_get_value(slider);
+	if (fm_player.audio_started)
+		audio_set_digital_volume(fm_player_volume);
+	_fm_player_update_volume();
+	return LV_RES_OK;
+}
+
+static void _fm_player_dpad(int dir)
+{
+	if (!fm_player.slider || fm_player.stop_requested)
+		return;
+
+	int volume = fm_player_volume;
+	if (dir == NYX_DPAD_LEFT)
+		volume -= 5;
+	else if (dir == NYX_DPAD_RIGHT)
+		volume += 5;
+	else
+		return;
+
+	if (volume < 0)
+		volume = 0;
+	if (volume > 100)
+		volume = 100;
+
+	fm_player_volume = volume;
+	if (fm_player.audio_started)
+		audio_set_digital_volume(fm_player_volume);
+	lv_slider_set_value(fm_player.slider, volume);
+	_fm_player_update_volume();
+}
+
+static void _fm_player_stop(void)
+{
+	fm_player.stop_requested = true;
+}
+
+static void _fm_player_request_bgm(void)
+{
+	if (!fm_player.stop_requested)
+		fm_player.bgm_requested = true;
+}
+
+static lv_res_t _fm_player_button_action(lv_obj_t *btns, const char *txt)
+{
+	if (lv_btnm_get_pressed(btns) == 0)
+		_fm_player_request_bgm();
+	else
+		_fm_player_stop();
+	return LV_RES_OK;
+}
+
+static void _fm_bgm_toggle_path(const char *path)
+{
+	if (bgm_is_current(path))
+	{
+		bgm_remove();
+		_fm_msg("#C7EA46 배경음악이 해제되었습니다.#");
+		return;
+	}
+
+	const char *err = bgm_set(path);
+	if (err)
+	{
+		char msg[192];
+		s_printf(msg, "#FFDD00 %s#", err);
+		_fm_msg(msg);
+	}
+	else
+		_fm_msg("#C7EA46 배경음악으로 지정되었습니다.#");
+}
+
+static void _fm_player_lock_input(void)
+{
+	// The audio popup owns controller input until playback is cleaned up.
+	_fm_mbox_lock_input();
+	nyx_jc_dpad_action = _fm_player_dpad;
+	nyx_jc_a_action = _fm_view_dummy;
+	nyx_jc_b_action = _fm_player_stop;
+	nyx_jc_x_action = _fm_player_request_bgm;
+	nyx_jc_dpad_mode = true;
+}
+
+static void _fm_player_cleanup(bool restore_input, bool resume_bgm)
+{
+	bool had_popup = fm_player.bg != NULL;
+	bool was_bgm_paused = fm_player.bgm_paused;
+
+	if (fm_player.task)
+		lv_task_del(fm_player.task);
+
+	if (fm_player.audio_started)
+	{
+		audio_stream_stop();
+		audio_set_digital_volume(100);
+	}
+
+	if (fm_player.fp)
+	{
+		f_close(fm_player.fp);
+		free(fm_player.fp);
+	}
+
+	if (fm_player.raw)
+		free(fm_player.raw);
+	if (fm_player.pcm)
+		free(fm_player.pcm);
+
+	if (had_popup)
+		lv_obj_del(fm_player.bg);
+
+	memset(&fm_player, 0, sizeof(fm_player));
+
+	if (was_bgm_paused && resume_bgm)
+		bgm_resume();
+
+	if (had_popup && restore_input && fm.win)
+		_fm_restore_browser_input();
+}
+
+static void _fm_player_format_time(char *text, u32 seconds, bool hours)
+{
+	if (hours)
+		s_printf(text, "%02d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60);
+	else
+		s_printf(text, "%02d:%02d", seconds / 60, seconds % 60);
+}
+
+static void _fm_player_update_progress(void)
+{
+	u32 total_frames = fm_player.info.data_size / fm_player.frame_size;
+	u32 played = fm_player.played_frames;
+	u32 total_sec = total_frames / fm_player.info.sample_rate;
+	u32 played_sec = played / fm_player.info.sample_rate;
+
+	lv_bar_set_value(fm_player.progress, (u64)played * 1000 / total_frames);
+	if (played_sec != fm_player.last_second)
+	{
+		char text[24];
+		_fm_player_format_time(text, played_sec, total_sec >= 3600);
+		lv_label_set_text(fm_player.time_label, text);
+		fm_player.last_second = played_sec;
+	}
+}
+
+static bool _fm_player_wait_dma(void)
+{
+	u32 now = get_tmr_us();
+	if (!fm_player.waiting_dma)
+	{
+		fm_player.waiting_dma = true;
+		fm_player.stall_since = now;
+	}
+	else if ((u32)(now - fm_player.stall_since) > 1000000u)
+	{
+		_fm_player_cleanup(true, true);
+		_fm_msg("#FFDD00 오디오 재생 오류! (DMA)#");
+		return false;
+	}
+	return true;
+}
+
+static void _fm_player_task(void *param)
+{
+	if (sd_get_card_removed())
+	{
+		_fm_player_cleanup(true, true);
+		return;
+	}
+
+	if (fm_player.bgm_requested)
+	{
+		char path[FM_PATH_SIZE];
+		strcpy(path, fm_player.path);
+		// Stop the preview first, but do not restart the old BGM before changing it.
+		_fm_player_cleanup(true, false);
+		_fm_bgm_toggle_path(path);
+		bgm_resume();
+		return;
+	}
+
+	if (fm_player.stop_requested)
+	{
+		_fm_player_cleanup(true, true);
+		return;
+	}
+
+	// Keep the next half decoded in a staging buffer before it is needed.
+	if (!fm_player.pending && fm_player.remaining)
+	{
+		if (!_fm_player_read_pcm(fm_player.pcm, &fm_player.pending))
+		{
+			_fm_player_cleanup(true, true);
+			if (!sd_get_card_removed())
+				_fm_msg("#FFDD00 WAV 파일 읽기 실패!#");
+			return;
+		}
+	}
+
+	if (!audio_stream_ready())
+	{
+		_fm_player_wait_dma();
+		return;
+	}
+
+	// The inactive half has just finished playing. Count its real PCM frames,
+	// not the number submitted ahead to DMA. Padding never counts as audio.
+	u32 half = fm_player.next_half;
+	u32 played = fm_player.played_frames + fm_player.half_data_frames[half];
+	u32 total = fm_player.info.data_size / fm_player.frame_size;
+	if (played >= total)
+	{
+		_fm_player_cleanup(true, true);
+		return;
+	}
+
+	const s16 silence[2] = { 0, 0 };
+	u32 pending = fm_player.pending;
+	u32 sent = pending ? audio_stream_put(fm_player.pcm, pending) : audio_stream_put(silence, 1);
+	if (!sent)
+	{
+		_fm_player_wait_dma();
+		return;
+	}
+
+	fm_player.waiting_dma = false;
+	fm_player.played_frames = played;
+	fm_player.half_data_frames[half] = pending ? sent : 0;
+	fm_player.next_half ^= 1u;
+	fm_player.pending = 0;
+	_fm_player_update_progress();
+}
+
+static bool _fm_player_create_popup(const char *name)
+{
+	// LVGL holds pointers to styles. Rebuild these from the active Nyx theme
+	// each time the popup opens, but keep them alive until all objects are gone.
+	static lv_style_t card_style, title_style, track_style, format_style, progress_bg, progress_ind;
+	static lv_style_t slider_bg, slider_ind, button_bg, button_rel, button_pr;
+	lv_theme_t *th = lv_theme_get_current();
+
+	lv_style_copy(&card_style, th->mbox.bg);
+	card_style.body.radius = LV_DPI / 7;
+	card_style.body.padding.hor = LV_DPI * 3 / 10;
+	card_style.body.padding.ver = LV_DPI / 4;
+	card_style.body.padding.inner = LV_DPI / 5;
+	card_style.body.shadow.width = LV_DPI / 10;
+
+	lv_style_copy(&title_style, th->label.prim);
+	title_style.text.font = card_style.text.font;
+	title_style.text.color = th->bar.indic->body.main_color;
+
+	lv_style_copy(&track_style, th->label.prim);
+	track_style.text.line_space = 0;
+	lv_style_copy(&format_style, &hint_small_style);
+	format_style.text.color = LV_COLOR_HEX(0xC7EA46);
+
+	// The theme's normal bar padding is too large for a slim progress track.
+	lv_style_copy(&progress_bg, th->bar.bg);
+	progress_bg.body.padding.hor = 0;
+	progress_bg.body.padding.ver = 0;
+	progress_bg.body.radius = LV_RADIUS_CIRCLE;
+	lv_style_copy(&progress_ind, th->bar.indic);
+	progress_ind.body.padding.hor = 0;
+	progress_ind.body.padding.ver = 0;
+	progress_ind.body.radius = LV_RADIUS_CIRCLE;
+
+	lv_style_copy(&slider_bg, th->slider.bg);
+	slider_bg.body.radius = LV_RADIUS_CIRCLE;
+	slider_bg.body.padding.hor = LV_DPI / 10;
+	slider_bg.body.padding.ver = LV_DPI / 10;
+	lv_style_copy(&slider_ind, th->slider.indic);
+	slider_ind.body.radius = LV_RADIUS_CIRCLE;
+
+	lv_style_copy(&button_bg, th->mbox.btn.bg);
+	button_bg.body.padding.hor = 0;
+	button_bg.body.padding.ver = 0;
+	button_bg.body.padding.inner = LV_DPI / 8;
+	lv_style_copy(&button_rel, th->mbox.btn.rel);
+	button_rel.body.radius = LV_DPI / 10;
+	button_rel.body.padding.ver = LV_DPI / 6;
+	button_rel.body.shadow.width = LV_DPI / 25;
+	lv_style_copy(&button_pr, th->mbox.btn.pr);
+	button_pr.body.radius = button_rel.body.radius;
+	button_pr.body.padding.ver = button_rel.body.padding.ver;
+
+	fm_player.bg = lv_obj_create(lv_scr_act(), NULL);
+	if (!fm_player.bg)
+		return false;
+
+	lv_obj_set_style(fm_player.bg, &mbox_darken);
+	lv_obj_set_size(fm_player.bg, LV_HOR_RES, LV_VER_RES);
+	lv_obj_set_click(fm_player.bg, true);
+
+	lv_obj_t *mbox = lv_mbox_create(fm_player.bg, NULL);
+	if (!mbox)
+		return false;
+
+	lv_mbox_set_style(mbox, LV_MBOX_STYLE_BG, &card_style);
+	lv_obj_set_width(mbox, LV_HOR_RES / 2 + LV_DPI / 2);
+	lv_mbox_set_text(mbox, "WAV 재생");
+	lv_obj_t *title = lv_obj_get_child(mbox, NULL);
+	if (title)
+		lv_label_set_style(title, &title_style);
+
+	lv_coord_t width = lv_obj_get_width(mbox) - 2 * card_style.body.padding.hor;
+	lv_obj_t *content = lv_cont_create(mbox, NULL);
+	if (!content)
+		return false;
+	lv_cont_set_style(content, &lv_style_transp);
+	lv_cont_set_layout(content, LV_LAYOUT_OFF);
+	lv_cont_set_fit(content, false, false);
+	lv_obj_set_click(content, false);
+	lv_obj_set_width(content, width);
+
+	// Track name and file format.
+	lv_obj_t *filename = lv_label_create(content, NULL);
+	if (!filename)
+		return false;
+	lv_label_set_style(filename, &track_style);
+	lv_label_set_long_mode(filename, LV_LABEL_LONG_DOT);
+	lv_label_set_align(filename, LV_LABEL_ALIGN_LEFT);
+	lv_obj_set_size(filename, width, lv_font_get_height(track_style.text.font) + 2);
+	lv_label_set_text(filename, name);
+	lv_obj_set_pos(filename, 0, 0);
+
+	lv_obj_t *format = lv_label_create(content, NULL);
+	if (!format)
+		return false;
+	lv_label_set_style(format, &format_style);
+	char text[96];
+	s_printf(text, "PCM %d-bit   /   %dch   /   %d Hz",
+		fm_player.info.bits, fm_player.info.channels, fm_player.info.sample_rate);
+	lv_label_set_text(format, text);
+	lv_coord_t y = lv_obj_get_height(filename) + LV_DPI / 12;
+	lv_obj_set_pos(format, 0, y);
+	y += lv_obj_get_height(format) + LV_DPI / 5;
+
+	// Progress track and separate elapsed / total time labels.
+	fm_player.progress = lv_bar_create(content, NULL);
+	if (!fm_player.progress)
+		return false;
+	lv_bar_set_style(fm_player.progress, LV_BAR_STYLE_BG, &progress_bg);
+	lv_bar_set_style(fm_player.progress, LV_BAR_STYLE_INDIC, &progress_ind);
+	lv_obj_set_size(fm_player.progress, width, LV_DPI / 10);
+	lv_bar_set_range(fm_player.progress, 0, 1000);
+	lv_bar_set_value(fm_player.progress, 0);
+	lv_obj_set_pos(fm_player.progress, 0, y);
+	y += lv_obj_get_height(fm_player.progress) + LV_DPI / 12;
+
+	fm_player.time_label = lv_label_create(content, NULL);
+	if (!fm_player.time_label)
+		return false;
+	lv_label_set_style(fm_player.time_label, &hint_small_style_white);
+	fm_player.last_second = (u32)-1;
+	_fm_player_update_progress();
+	lv_obj_set_pos(fm_player.time_label, 0, y);
+
+	lv_obj_t *duration = lv_label_create(content, NULL);
+	if (!duration)
+		return false;
+	lv_label_set_style(duration, &hint_small_style);
+	u32 total_sec = (fm_player.info.data_size / fm_player.frame_size) / fm_player.info.sample_rate;
+	_fm_player_format_time(text, total_sec, total_sec >= 3600);
+	lv_label_set_text(duration, text);
+	lv_obj_set_pos(duration, width - lv_obj_get_width(duration), y);
+	y += MAX(lv_obj_get_height(fm_player.time_label), lv_obj_get_height(duration)) + LV_DPI / 4;
+
+	// Volume label and percentage above a full-width slider.
+	lv_obj_t *row = lv_cont_create(content, NULL);
+	if (!row)
+		return false;
+	lv_cont_set_style(row, &lv_style_transp);
+	lv_cont_set_layout(row, LV_LAYOUT_OFF);
+	lv_cont_set_fit(row, false, false);
+	lv_obj_set_click(row, false);
+	lv_obj_set_width(row, width);
+	lv_obj_set_pos(row, 0, y);
+
+	lv_obj_t *volume_title = lv_label_create(row, NULL);
+	if (!volume_title)
+		return false;
+	lv_label_set_style(volume_title, &hint_small_style);
+	lv_label_set_text(volume_title, "볼륨");
+	lv_obj_set_pos(volume_title, 0, 0);
+
+	fm_player.volume_label = lv_label_create(row, NULL);
+	if (!fm_player.volume_label)
+		return false;
+	lv_label_set_style(fm_player.volume_label, &hint_small_style_white);
+	_fm_player_update_volume();
+
+	fm_player.slider = lv_slider_create(row, NULL);
+	if (!fm_player.slider)
+		return false;
+	lv_slider_set_style(fm_player.slider, LV_SLIDER_STYLE_BG, &slider_bg);
+	lv_slider_set_style(fm_player.slider, LV_SLIDER_STYLE_INDIC, &slider_ind);
+	lv_obj_set_size(fm_player.slider, width, LV_DPI * 2 / 5);
+	lv_slider_set_knob_in(fm_player.slider, true);
+	lv_slider_set_range(fm_player.slider, 0, 100);
+	lv_slider_set_value(fm_player.slider, fm_player_volume);
+	lv_slider_set_action(fm_player.slider, _fm_player_slider_action);
+	lv_coord_t slider_y = MAX(lv_obj_get_height(volume_title), lv_obj_get_height(fm_player.volume_label)) + LV_DPI / 12;
+	lv_obj_set_pos(fm_player.slider, 0, slider_y);
+	lv_obj_set_height(row, slider_y + lv_obj_get_height(fm_player.slider));
+	lv_obj_set_height(content, y + lv_obj_get_height(row));
+
+	// Keep action labels text-only. Controller X/B shortcuts remain available.
+	static const char *set_map[] = { "\223ⓧ BGM 지정", "\222ⓑ 닫기", "" };
+	static const char *remove_map[] = { "\223ⓧ BGM 해제", "\222ⓑ 닫기", "" };
+	lv_mbox_add_btns(mbox, bgm_is_current(fm_player.path) ? remove_map : set_map,
+		_fm_player_button_action);
+	lv_mbox_set_style(mbox, LV_MBOX_STYLE_BTN_BG, &button_bg);
+	lv_mbox_set_style(mbox, LV_MBOX_STYLE_BTN_REL, &button_rel);
+	lv_mbox_set_style(mbox, LV_MBOX_STYLE_BTN_PR, &button_pr);
+	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
+	lv_obj_set_top(mbox, true);
+
+	_fm_player_lock_input();
+
+	return true;
+}
+
+static void _fm_play_wav(void)
+{
+	if (!fm.has_sel || fm.sel_is_dir || fm_player.fp || fm_player.bg)
+		return;
+
+	char path[FM_PATH_SIZE];
+	if (!_fm_join(path, fm.cwd, fm.sel))
+	{
+		_fm_msg("#FFDD00 경로가 너무 깁니다!#");
+		return;
+	}
+
+	if (sd_mount())
+	{
+		_fm_msg("#FFDD00 SD 카드 초기화 실패!#");
+		return;
+	}
+
+	FIL *fp = malloc(sizeof(FIL));
+	if (!fp)
+	{
+		_fm_msg("#FFDD00 메모리 할당 실패!#");
+		return;
+	}
+
+	if (f_open(fp, path, FA_READ | FA_OPEN_EXISTING) != FR_OK)
+	{
+		free(fp);
+		_fm_msg("#FFDD00 파일 열기 실패!#");
+		return;
+	}
+
+	fm_player.fp = fp;
+	const char *err = wav_parse(fp, &fm_player.info);
+	if (err)
+	{
+		_fm_player_cleanup(false, true);
+		char msg[192];
+		s_printf(msg, "#FFDD00 %s#", err);
+		_fm_msg(msg);
+		return;
+	}
+
+	strcpy(fm_player.path, path);
+	fm_player.frame_size = fm_player.info.channels * (fm_player.info.bits / 8);
+	fm_player.remaining = fm_player.info.data_size;
+
+	// About 0.5 seconds per half (at least ~341 ms even at 96 kHz).
+	// A 535-frame half gave only ~11 ms at 48 kHz and could underrun
+	// whenever LVGL refreshed the display or FatFs paused on an SD read.
+	fm_player.half_frames = MIN(AUDIO_STREAM_HALF_FRAMES, fm_player.info.sample_rate / 2);
+	fm_player.pcm = malloc(fm_player.half_frames * 2u * 2u * sizeof(s16));
+	if (fm_player.info.bits != 16 || fm_player.info.channels != 2)
+	{
+		fm_player.raw = malloc(fm_player.half_frames * fm_player.frame_size);
+		if (!fm_player.raw)
+			goto alloc_fail;
+	}
+	if (!fm_player.pcm)
+		goto alloc_fail;
+
+	// Prime both halves before enabling playback; do not begin with an empty ring.
+	if (!_fm_player_read_pcm(fm_player.pcm, &fm_player.half_data_frames[0]) ||
+		!_fm_player_read_pcm(fm_player.pcm + fm_player.half_frames * 2u, &fm_player.half_data_frames[1]))
+	{
+		_fm_player_cleanup(false, true);
+		_fm_msg("#FFDD00 WAV 파일 읽기 실패!#");
+		return;
+	}
+
+	if (!_fm_player_create_popup(fm.sel))
+		goto alloc_fail;
+
+	fm_player.task = lv_task_create(_fm_player_task, 5, LV_TASK_PRIO_HIGH, NULL);
+	if (!fm_player.task)
+		goto alloc_fail;
+
+	// Present the completed popup before starting the preview DMA.
+	// Creating LVGL objects alone does not draw them until the next refresh.
+	lv_refr_now();
+
+	bgm_pause();
+	fm_player.bgm_paused = true;
+	audio_set_sample_rate(fm_player.info.sample_rate);
+	audio_set_digital_volume(fm_player_volume);
+	audio_unmute_all();
+	fm_player.audio_started = true;
+
+	if (!audio_stream_start_prefilled(fm_player.pcm,
+		fm_player.half_data_frames[0] + fm_player.half_data_frames[1], fm_player.half_frames))
+	{
+		_fm_player_cleanup(true, true);
+		_fm_msg("#FFDD00 오디오 초기화 실패! (DMA)#");
+	}
+	return;
+
+alloc_fail:
+	_fm_player_cleanup(true, true);
+	_fm_msg("#FFDD00 메모리 할당 실패!#");
+}
+
 static bool _fm_write_file(const char *path, const char *txt)
 {
 	if (sd_mount())
@@ -1609,6 +2244,7 @@ static void _fm_view_dpad(int dir)
 
 static lv_res_t _fm_close(lv_obj_t *btn)
 {
+	_fm_player_cleanup(false, true);
 	fm_close_btn = NULL;
 	fm.win = NULL;
 
@@ -3082,6 +3718,12 @@ static lv_res_t _fm_entry_action(lv_obj_t *btn)
 		return LV_RES_INV;
 	}
 
+	if (_fm_is_wav(fm.sel))
+	{
+		_fm_play_wav();
+		return LV_RES_OK;
+	}
+
 	if (_fm_is_text(fm.sel))
 	{
 		_fm_view_text();
@@ -3609,6 +4251,12 @@ static void _fm_enter_selected(void)
 		return;
 	}
 
+	if (_fm_is_wav(fm.sel))
+	{
+		_fm_play_wav();
+		return;
+	}
+
 	if (_fm_is_text(fm.sel))
 	{
 		_fm_view_text();
@@ -3692,7 +4340,7 @@ static void _fm_b_action(void)
 
 static void _fm_b_long_action(void)
 {
-	if (fm_view_ta || fm.kb_ta || fm_mbox_btnm || fm_progress_bg || !fm_close_btn)
+	if (fm_view_ta || fm.kb_ta || fm_mbox_btnm || fm_progress_bg || fm_player.bg || !fm_close_btn)
 		return;
 
 	_fm_close(fm_close_btn);

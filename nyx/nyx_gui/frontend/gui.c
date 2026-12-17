@@ -54,6 +54,7 @@
 #include "gui_tools_files.h"
 #include "gui_l4t_oc.h"
 #include "gui_bt_pair.h"
+#include "gui_bgm.h"
 #include <libs/lvgl/lv_draw/lv_draw_vbasic.h>
 //==========================
 
@@ -7610,6 +7611,9 @@ void nyx_load_and_run()
 	// Initialize temperature sensor.
 	tmp451_init();
 
+	// Initialize audio.
+	audio_init();
+
 	// Set hekate theme based on chosen hue.
 	lv_theme_t *th = lv_theme_hekate_init(n_cfg.theme_bg, n_cfg.theme_color, NULL); // n_cfg.theme_bg 0x0E0E1A
 	lv_theme_set_current(th);
@@ -7621,6 +7625,9 @@ void nyx_load_and_run()
 	lv_img_set_src(jc_drv_ctx.cursor, &touch_cursor);
 	lv_obj_set_opa_scale(jc_drv_ctx.cursor, LV_OPA_TRANSP);
 	lv_obj_set_opa_scale_enable(jc_drv_ctx.cursor, true);
+
+	// Start background music.
+	bgm_boot_start();
 
 	// Check if sd card issues.
 	if (sd_get_mode() == SD_1BIT_HS25)

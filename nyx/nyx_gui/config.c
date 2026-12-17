@@ -64,10 +64,12 @@ void set_nyx_default_configuration()
 	n_cfg.ums_emmc_rw    = 0;
 	n_cfg.jc_disable     = 0;
 	n_cfg.jc_force_right = 0;
+	n_cfg.rcm_button     = !h_cfg.rcm_patched ? 1 : 0;
 	n_cfg.show_fps       = 0;
 	n_cfg.bpmp_clock     = 0;
 	n_cfg.train_mode     = 0;
-	n_cfg.rcm_button     = !h_cfg.rcm_patched ? 1 : 0;
+	n_cfg.bgm_volume     = 30;
+	n_cfg.bgm_path[0]    = 0;
 }
 
 int create_config_entry()
@@ -287,6 +289,16 @@ int create_nyx_config_entry(bool force_unmount)
 	f_puts("\nrcmbutton=", &fp);
 	itoa(n_cfg.rcm_button, lbuf, 10);
 	f_puts(lbuf, &fp);
+
+	f_puts("\nbgmvolume=", &fp);
+	itoa(n_cfg.bgm_volume, lbuf, 10);
+	f_puts(lbuf, &fp);
+
+	if (n_cfg.bgm_path[0])
+	{
+		f_puts("\nbgm=", &fp);
+		f_puts(n_cfg.bgm_path, &fp);
+	}
 
 	f_puts("\n", &fp);
 

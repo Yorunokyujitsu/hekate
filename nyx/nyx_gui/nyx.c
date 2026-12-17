@@ -339,14 +339,21 @@ skip_main_cfg_parse:
 					n_cfg.jc_disable     = atoi(kv->val) == 1;
 				else if (!strcmp("jcforceright", kv->key))
 					n_cfg.jc_force_right = atoi(kv->val) == 1;
+				else if (!strcmp("rcmbutton", kv->key))
+					n_cfg.rcm_button     = atoi(kv->val);
 				else if (!strcmp("showfps", kv->key))
 					n_cfg.show_fps       = atoi(kv->val);
 				else if (!strcmp("bpmpclock",    kv->key))
 					n_cfg.bpmp_clock     = atoi(kv->val);
 				else if (!strcmp("trainmode", kv->key))
 					n_cfg.train_mode     = atoi(kv->val);
-				else if (!strcmp("rcmbutton", kv->key))
-					n_cfg.rcm_button     = atoi(kv->val);
+				else if (!strcmp("bgmvolume",    kv->key))
+				{
+					int volume = atoi(kv->val);
+					n_cfg.bgm_volume = volume < 0 ? 0 : MIN(volume, 100);
+				}
+				else if (!strcmp("bgm",          kv->key) && strlen(kv->val) < sizeof(n_cfg.bgm_path))
+					strcpy(n_cfg.bgm_path, kv->val);
 			}
 
 			// Check if user canceled time setting before.
