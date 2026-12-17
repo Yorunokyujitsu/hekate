@@ -149,6 +149,7 @@ void nyx_create_onoff_button(lv_theme_t *th, lv_obj_t *parent, lv_obj_t *btn, co
 lv_res_t nyx_generic_onoff_toggle(lv_obj_t *btn);
 void manual_system_maintenance(bool refresh);
 void nyx_load_and_run();
+void nyx_chainload(u32 addr);
 /* Dock/TV handoff hooks used by tools that suspend the GUI. */
 void gui_tv_shutdown(void);
 void gui_tv_resume_detection(void);

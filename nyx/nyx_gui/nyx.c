@@ -30,12 +30,15 @@
 
 #include "frontend/fe_emmc_tools.h"
 #include "frontend/gui.h"
+#include "../ccplex/cpu0_host.h"
 
 //====================================================
 //  ASAP: custom image, icons includes declarations.
 //====================================================
+#ifdef NYX_CPU0_IMAGE
 #include "frontend/fe_emummc_tools.h"
 #include "gfx/asap_custom.h"
+#endif
 //====================================================
 
 nyx_config n_cfg;
@@ -49,6 +52,63 @@ const volatile ipl_ver_meta_t __attribute__((section ("._ipl_version"))) ipl_ver
 volatile nyx_storage_t *nyx_str = (nyx_storage_t *)NYX_STORAGE_ADDR;
 volatile boot_cfg_t *b_cfg;
 
+// Convert DRAM density to 0.5GB units.
+static u32 density_to_halfgb(u8 density)
+{
+	switch (density) {
+	case 2: return 1; // 512MB
+	case 4: return 2; // 1GB
+	case 6: return 4; // 2GB
+	default: return 0;
+	}
+}
+// Calculate RAM size per side.
+static u32 side_ram_halfgb(bool chip1)
+{
+	emc_mr_data_t ram_vendor  = sdram_read_mrx(MR5_MAN_ID);
+	emc_mr_data_t ram_rev0    = sdram_read_mrx(MR6_REV_ID1);
+	emc_mr_data_t ram_rev1    = sdram_read_mrx(MR7_REV_ID2);
+	emc_mr_data_t ram_density = sdram_read_mrx(MR8_DENSITY);
+
+	u32 channels = (EMC(EMC_FBIO_CFG7) >> 1) & 3;
+	channels = (channels & 1) + ((channels & 2) >> 1);
+
+	u32 actual_ranks =
+		(chip1
+		 ? (ram_vendor.chip1.rank0_ch0 == ram_vendor.chip1.rank1_ch0 &&
+			ram_vendor.chip1.rank0_ch1 == ram_vendor.chip1.rank1_ch1 &&
+			ram_rev0.chip1.rank0_ch0 == ram_rev0.chip1.rank1_ch0 &&
+			ram_rev0.chip1.rank0_ch1 == ram_rev0.chip1.rank1_ch1 &&
+			ram_rev1.chip1.rank0_ch0 == ram_rev1.chip1.rank1_ch0 &&
+			ram_rev1.chip1.rank0_ch1 == ram_rev1.chip1.rank1_ch1 &&
+			ram_density.chip1.rank0_ch0 == ram_density.chip1.rank1_ch0 &&
+			ram_density.chip1.rank0_ch1 == ram_density.chip1.rank1_ch1)
+		 : (ram_vendor.chip0.rank0_ch0 == ram_vendor.chip0.rank1_ch0 &&
+			ram_vendor.chip0.rank0_ch1 == ram_vendor.chip0.rank1_ch1 &&
+			ram_rev0.chip0.rank0_ch0 == ram_rev0.chip0.rank1_ch0 &&
+			ram_rev0.chip0.rank0_ch1 == ram_rev0.chip0.rank1_ch1 &&
+			ram_rev1.chip0.rank0_ch0 == ram_rev1.chip0.rank1_ch0 &&
+			ram_rev1.chip0.rank0_ch1 == ram_rev1.chip0.rank1_ch1 &&
+			ram_density.chip0.rank0_ch0 == ram_density.chip0.rank1_ch0 &&
+			ram_density.chip0.rank0_ch1 == ram_density.chip0.rank1_ch1))
+		? 2 : 1;
+
+	u8 density = chip1
+		? (ram_density.chip1.rank0_ch0 & 0x3C) >> 2
+		: (ram_density.chip0.rank0_ch0 & 0x3C) >> 2;
+
+	return actual_ranks * channels * density_to_halfgb(density);
+}
+// Check for a valid 8GB configuration.
+bool is_8gb_case(void)
+{
+	u32 left  = side_ram_halfgb(false);
+	u32 right = side_ram_halfgb(true);
+
+	return (left == right) && (left == 8);
+}
+
+#ifdef NYX_CPU0_IMAGE
 char *emmcsn_path_impl(char *path, char *sub_dir, char *filename, sdmmc_storage_t *storage)
 {
 	static char emmc_sn[9] = {0};
@@ -140,10 +200,7 @@ static lv_res_t boot_payload_buffer(const void *src, u32 size)
 		ALIGN(size, 0x10)
 	);
 
-	hw_deinit(false);
-
-	void (*payload)(void) = (void *)EXT_PAYLOAD_ADDR;
-	payload();
+	nyx_chainload(EXT_PAYLOAD_ADDR);
 
 	return LV_RES_OK;
 }
@@ -233,6 +290,8 @@ lv_res_t launch_atlas(lv_obj_t *list)
 	return generic_boot_payload("bootloader/payloads/", "ATLAS.bin");
 }
 //==========================
+
+#endif
 
 static void _load_saved_configuration()
 {
@@ -343,8 +402,8 @@ skip_main_cfg_parse:
 					n_cfg.rcm_button     = atoi(kv->val);
 				else if (!strcmp("showfps", kv->key))
 					n_cfg.show_fps       = atoi(kv->val);
-				else if (!strcmp("bpmpclock",    kv->key))
-					n_cfg.bpmp_clock     = atoi(kv->val);
+				else if (!strcmp("cpuclock",     kv->key))
+					n_cfg.cpu_clock      = nyx_cpu_clock_validate(atoi(kv->val));
 				else if (!strcmp("trainmode", kv->key))
 					n_cfg.train_mode     = atoi(kv->val);
 				else if (!strcmp("bgmvolume",    kv->key))
@@ -374,6 +433,7 @@ skip_main_cfg_parse:
 	ini_free(&ini_nyx_sections);
 }
 
+#ifdef NYX_CPU0_IMAGE
 static int nyx_load_resources()
 {
 	FIL fp;
@@ -478,14 +538,67 @@ error_occured:
 	}
 }
 
-void nyx_init_load_res()
+// Leave Nyx via the BPMP host. All custom payload launchers share this path.
+void nyx_chainload(u32 addr)
+{
+	sd_end();
+	nyx_cpu0_request(CPU0_REQ_CHAINLOAD, addr);
+}
+#else
+static void _nyx_bpmp_init()
 {
 	bpmp_mmu_enable();
 	bpmp_clk_rate_get();
+	bpmp_clk_rate_set(BPMP_CLK_NORMAL); // The BPMP host stays at 408 MHz.
+	set_default_configuration();
+	set_nyx_default_configuration();
 
-	// Set a modest clock for init. It will be restored later if possible.
-	bpmp_clk_rate_set(BPMP_CLK_LOWEST_BOOST);
+	if (nyx_str->info_ex.magic == NYX_NEW_INFO &&
+	    (nyx_str->info_ex.rsvd_flags & RSVD_FLAG_DRAM_8GB))
+		fuse_force_8gb_dramid();
 
+	bool mounted = !sd_mount();
+	if (!mounted)
+	{
+		sd_end();
+		mounted = !sd_mount();
+	}
+	if (mounted)
+		_load_saved_configuration();
+
+	// Disable DRAM training on 4GB Mariko running in 8GB mode.
+	bool invalid_8gb_mode = h_cfg.t210b01 && (fuse_read_dramid(true) != fuse_read_dramid(false)) && !is_8gb_case();
+	if (invalid_8gb_mode && n_cfg.train_mode != TRAIN_MODE_DISABLE)
+	{
+		n_cfg.train_mode = TRAIN_MODE_DISABLE;
+		if (mounted)
+			create_nyx_config_entry(false);
+	}
+
+	// Train DRAM and switch to max frequency.
+	bool trained = false;
+	if (!h_cfg.t210b01 || n_cfg.train_mode != TRAIN_MODE_DISABLE)
+		minerva_init((minerva_str_t *)&nyx_str->minerva);
+
+	if (!h_cfg.t210b01) {
+		minerva_change_freq(FREQ_1600);
+	} else if (n_cfg.train_mode != TRAIN_MODE_DISABLE) {
+		MarikoTrainMemory(&trained);
+
+		if (!trained)
+			EPRINTF("Failed to train memory!");
+	}
+
+	// The host and CPU0 have separate SD driver state.
+	sd_end();
+}
+#endif
+
+#ifdef NYX_CPU0_IMAGE
+#include "../ccplex/cpu0_dfll.h"
+
+void nyx_init_load_res()
+{
 	// Set bootloader's default configuration.
 	set_default_configuration();
 	set_nyx_default_configuration();
@@ -546,27 +659,6 @@ void nyx_init_load_res()
 		}
 	}
 
-	// Disable DRAM training on 4GB Mariko running in 8GB mode.
-	bool invalid_8gb_mode = h_cfg.t210b01 && (fuse_read_dramid(true) != fuse_read_dramid(false)) && !is_8gb_case();
-	if (invalid_8gb_mode && n_cfg.train_mode != TRAIN_MODE_DISABLE)
-	{
-		n_cfg.train_mode = TRAIN_MODE_DISABLE;
-		create_nyx_config_entry(false);
-	}
-
-	// Train DRAM and switch to max frequency.
-	bool trained = false;
-	if (!h_cfg.t210b01 || n_cfg.train_mode != TRAIN_MODE_DISABLE)
-		minerva_init((minerva_str_t *)&nyx_str->minerva);
-
-	if (!h_cfg.t210b01) {
-		minerva_change_freq(FREQ_1600);
-	} else if (n_cfg.train_mode != TRAIN_MODE_DISABLE) {
-		MarikoTrainMemory(&trained);
-
-		if (!trained)
-			EPRINTF("Failed to train memory!");
-	}
 
 	// Load Nyx resources.
 	if (nyx_load_resources())
@@ -576,42 +668,6 @@ void nyx_init_load_res()
 			_show_errors(SD_FILE_ERROR); // Fatal since resources are mandatory.
 	}
 
-	// Initialize nyx cfg to lower clock on first boot.
-	// In case of lower binned SoC, this can help with hangs.
-	if (!n_cfg.bpmp_clock)
-	{
-		// Set lower clock and save it.
-		n_cfg.bpmp_clock = 2;
-		create_nyx_config_entry(false);
-
-		// Start at max clock and test it.
-		n_cfg.bpmp_clock = 0;
-	}
-
-	// Set selected clock.
-	switch (n_cfg.bpmp_clock)
-	{
-	case 0:
-	case 1:
-		bpmp_clk_rate_set(BPMP_CLK_BIN0_BOOST);
-		break;
-	case 2:
-		bpmp_clk_rate_set(BPMP_CLK_BIN1_BOOST);
-		break;
-	case 3:
-		bpmp_clk_rate_set(BPMP_CLK_BIN2_BOOST);
-		break;
-	case 4:
-		bpmp_clk_rate_set(BPMP_CLK_BIN3_BOOST);
-		break;
-	case 6:
-		bpmp_clk_rate_set(BPMP_CLK_DEV_BOOST);
-		break;
-	case 5:
-	default:
-		bpmp_clk_rate_set(BPMP_CLK_NORMAL);
-		break;
-	}
 
 	// Load default launch icons and background if it exists.
 	nyx_load_bg_icons();
@@ -620,12 +676,28 @@ void nyx_init_load_res()
 	sd_unmount();
 }
 
+void nyx_cpu0_main()
+{
+	b_cfg = (boot_cfg_t *)(nyx_str->hekate + 0x94);
+	nyx_init_load_res();
+
+	// Apply the saved CPU clock after the configuration is loaded.
+	cpu0_dfll_set_mhz(n_cfg.cpu_clock);
+	if (!cpu0_dfll_is_active() && n_cfg.cpu_clock != NYX_CPU_CLOCK_DEFAULT)
+	{
+		// A rejected DFLL profile must not be retried at the next boot.
+		n_cfg.cpu_clock = NYX_CPU_CLOCK_DEFAULT;
+		cpu0_dfll_set_mhz(n_cfg.cpu_clock);
+		create_nyx_config_entry(false);
+	}
+
+	nyx_load_and_run();
+}
+#else
 void ipl_main()
 {
-	// Set heap address.
+	// BPMP retains the bootloader heap and owns the host loop.
 	heap_init((void *)IPL_HEAP_START);
-
-	b_cfg = (boot_cfg_t *)(nyx_str->hekate + 0x94);
 
 #ifdef DEBUG_UART_PORT
 	// Enable the selected uart debug port.
@@ -643,13 +715,8 @@ void ipl_main()
 	uart_wait_xfer(DEBUG_UART_PORT, UART_TX_IDLE);
 #endif
 
-	// Initialize the rest of hw and load Nyx resources.
-	nyx_init_load_res();
-
-	// Initialize Nyx GUI and show it.
-	nyx_load_and_run();
-
-	// Halt BPMP if we managed to get out of execution.
-	while (true)
-		bpmp_halt();
+	// Train DRAM on BPMP, then launch Nyx on CPU0.
+	_nyx_bpmp_init();
+	cpu0_host_run();
 }
+#endif

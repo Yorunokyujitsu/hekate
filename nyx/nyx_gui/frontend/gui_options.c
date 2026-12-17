@@ -21,6 +21,7 @@
 #include "gui.h"
 #include "gui_info.h"
 #include "gui_bgm.h"
+#include "cpu0_dfll.h"
 #include "../config.h"
 #include <libs/lvgl/lv_themes/lv_theme_hekate.h>
 #include <libs/lvgl/lvgl.h>
@@ -1437,7 +1438,7 @@ lv_res_t _action_win_nyx_options_passwd(lv_obj_t *btn)
 }
 
 //=======================================================================================
-//  ASAP: Advancded (DRAM training, BPMP clock, FPS, Display Refreshrate, filebrowser).
+//  ASAP: Advanced (CPU clock, SD overclock, FPS, Display Refreshrate, filebrowser).
 //=======================================================================================
 static lv_res_t _toggle_cfg_action(lv_obj_t *btn, bool state)
 {
@@ -1544,28 +1545,51 @@ static lv_obj_t *_create_adv_section(lv_obj_t *parent, lv_obj_t *label_sep, lv_o
 	return line;
 }
 
-static void _create_adv_hint(lv_obj_t *parent, lv_obj_t *base, const char *text, lv_coord_t y)
+static lv_obj_t *_create_adv_hint(lv_obj_t *parent, lv_obj_t *base, const char *text, lv_coord_t y)
 {
 	lv_obj_t *label = lv_label_create(parent, NULL);
 	lv_label_set_recolor(label, true);
 	lv_label_set_static_text(label, text);
 	lv_obj_set_style(label, &hint_small_style);
 	lv_obj_align(label, base, LV_ALIGN_OUT_BOTTOM_LEFT, 0, y);
+	return label;
 }
 
-/*static const u8 bpmp_clock_opt_vals[] = { 5, 4, 3, 2, 1, 6 };
+static const u16 cpu_clock_opt_vals[] = { 612, 1020, 1581, 1785, 1963 };
 
-static lv_res_t _bpmp_clock_action(lv_obj_t *ddlist)
+static u32 _cpu_clock_selection(u32 mhz)
+{
+	u32 count = ARRAY_SIZE(cpu_clock_opt_vals) - !h_cfg.t210b01;
+	for (u32 i = 0; i < count; i++)
+		if (cpu_clock_opt_vals[i] == mhz)
+			return i;
+	return 1; // 1020 MHz.
+}
+
+static lv_res_t _cpu_clock_action(lv_obj_t *ddlist)
 {
 	u32 idx = lv_ddlist_get_selected(ddlist);
-	if (idx >= sizeof(bpmp_clock_opt_vals))
-		idx = 0;
+	u32 count = ARRAY_SIZE(cpu_clock_opt_vals) - !h_cfg.t210b01;
+	if (idx >= count)
+		idx = 1;
 
-	n_cfg.bpmp_clock = bpmp_clock_opt_vals[idx];
+	// Apply first. A clock that freezes immediately must not be saved.
+	u32 mhz = nyx_cpu_clock_validate(cpu_clock_opt_vals[idx]);
+	cpu0_dfll_set_mhz(mhz);
+	if (!cpu0_dfll_is_active())
+	{
+		// Keep a supported default if calibration rejects a profile.
+		if (mhz != NYX_CPU_CLOCK_DEFAULT)
+			cpu0_dfll_set_mhz(NYX_CPU_CLOCK_DEFAULT);
+		mhz = NYX_CPU_CLOCK_DEFAULT;
+	}
+
+	lv_ddlist_set_selected(ddlist, _cpu_clock_selection(mhz));
+	n_cfg.cpu_clock = mhz;
 	create_nyx_config_entry(false);
 
 	return LV_RES_OK;
-}*/
+}
 
 static const u8 sd_oc_opt_vals[] = { 0, 1, 2, 3, 4, 5 };
 
@@ -1771,7 +1795,7 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 	line_sep = _create_adv_section(h1, label_sep, line_sep, SYMBOL_DIRECTORY"  Filebrowser", LV_DPI * 3);
 
 	lv_obj_t *btn_fb = _create_adv_toggle(
-	h1, SYMBOL_SD" 파일 탐색기 #008EED    ON#",
+	h1, "Ⓢ 파일 탐색기 #008EED    ON#",
 	_show_fb_action, !n_cfg.rcm_button);
 	lv_obj_align(btn_fb, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, 35);
 
@@ -1784,7 +1808,7 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 	line_sep = _create_adv_header(h2, &label_sep, SYMBOL_CHARGE"  오버클럭", line_pp);
 
 	lv_obj_t *label_sd_oc = lv_label_create(h2, NULL);
-	lv_label_set_static_text(label_sd_oc, SYMBOL_LIST" SD Card 오버클럭");
+	lv_label_set_static_text(label_sd_oc, SYMBOL_SD" SD Card 오버클럭");
 	lv_obj_set_style(label_sd_oc, lv_theme_get_current()->label.prim);
 	lv_obj_align(label_sd_oc, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, LV_DPI / 2);
 
@@ -1793,8 +1817,8 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 	lv_obj_set_top(ddlist_sd_oc, true);
 	// Widen the box to prevent clipping
 	lv_ddlist_set_options(ddlist_sd_oc,
-		"기본 클럭    \n"
-		"SDR125\n"
+		"기본 클럭\n"
+		"SDR125    \n"
 		"SDR142\n"
 		"SDR166\n"
 		"SDR200\n"
@@ -1814,60 +1838,56 @@ lv_res_t _create_tab_options_advanced(lv_obj_t *btn)
 	lv_obj_align(ddlist_sd_oc, label_sd_oc, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 1, 0);
 	lv_ddlist_set_action(ddlist_sd_oc, _sd_oc_action);
 
-	_create_adv_hint(h2, label_sd_oc,
+	lv_obj_t *sd_hint = _create_adv_hint(h2, label_sd_oc,
 		"Ｈ 부팅 시 #C7EA46 SD Card 오버클럭#을 적용합니다.\n"
 		"#00DDFF 기본#: SDR104\n"
 		"#FFBA00 안내#: #FF8000 시험적# 기능이며, #FF3C28 불안정#할 수 있으므로 사용에 주의하세요.", LV_DPI / 2);
 
-	// Create BPMP container
-	/*lv_obj_t *h2 = _create_adv_cont(win, &h_style);
-	line_sep = _create_adv_header(h2, &label_sep, SYMBOL_CHARGE"  BPMP", line_pp);
+	// CPU clock, directly below the SD overclock section.
+	lv_obj_t *label_cpu = lv_label_create(h2, NULL);
+	lv_label_set_static_text(label_cpu, SYMBOL_CHIP" CPU 클럭");
+	lv_obj_set_style(label_cpu, lv_theme_get_current()->label.prim);
+	lv_obj_align(label_cpu, sd_hint, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI * 2 / 3);
 
-	lv_obj_t *label_bpmp = lv_label_create(h2, NULL);
-	lv_label_set_static_text(label_bpmp, SYMBOL_LIST" BPMP 클럭");
-	lv_obj_set_style(label_bpmp, lv_theme_get_current()->label.prim);
-	lv_obj_align(label_bpmp, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, LV_DPI / 2);
+	lv_obj_t *ddlist_cpu = lv_ddlist_create(h2, NULL);
+	lv_ddlist_set_draw_arrow(ddlist_cpu, true);
+	lv_obj_set_top(ddlist_cpu, true);
+	lv_ddlist_set_options(ddlist_cpu, h_cfg.t210b01 ?
+		"612 ｍ\n"
+		"1020 ｍ (기본)    \n"
+		"1581 ｍ\n"
+		"1785 ｍ\n"
+		"1963 ｍ" : "612 ｍ\n"
+		"1020 ｍ (기본)    \n"
+		"1581 ｍ\n"
+		"1785 ｍ");
+	lv_ddlist_set_selected(ddlist_cpu, _cpu_clock_selection(n_cfg.cpu_clock));
+	lv_obj_align(ddlist_cpu, label_cpu, LV_ALIGN_OUT_RIGHT_MID, LV_DPI, 0);
+	// Keep both selectors in the same column without clipping the longer CPU option.
+	lv_coord_t dropdown_x = MIN(lv_obj_get_x(ddlist_sd_oc),
+		lv_obj_get_width(h2) - lv_obj_get_width(ddlist_cpu) - LV_DPI / 8);
+	lv_obj_set_x(ddlist_sd_oc, dropdown_x);
+	lv_obj_set_x(ddlist_cpu, dropdown_x);
 
-	lv_obj_t *ddlist_bpmp = lv_ddlist_create(h2, NULL);
-	lv_ddlist_set_draw_arrow(ddlist_bpmp, true);
-	lv_obj_set_top(ddlist_bpmp, true);
-	// Widen the box to prevent clipping
-	lv_ddlist_set_options(ddlist_bpmp,
-		"408 ｍ (Normal)    \n"
-		"544 ｍ (High)\n"
-		"563 ｍ (High2)\n"
-		"576 ｍ (Super)\n"
-		"589 ｍ (Hyper)\n"
-		"608 ｍ (Unsafe)");
-
-	// Select the clock
-	u32 bpmp_sel = 4;
-	for (u32 i = 0; i < sizeof(bpmp_clock_opt_vals); i++) {
-		if (bpmp_clock_opt_vals[i] == n_cfg.bpmp_clock) {
-			bpmp_sel = i;
-			break;
-		}
+	// Reserve space for the full expanded SD list, not just its closed row.
+	// Otherwise the lower CPU selector can cover the last SD options.
+	lv_style_t *sd_style = lv_obj_get_style(ddlist_sd_oc);
+	lv_coord_t sd_open_bottom = lv_obj_get_y(ddlist_sd_oc) +
+		lv_obj_get_height(lv_page_get_scrl(ddlist_sd_oc)) + 2 * sd_style->body.padding.ver;
+	lv_coord_t cpu_min_y = sd_open_bottom + LV_DPI / 6;
+	if (lv_obj_get_y(ddlist_cpu) < cpu_min_y)
+	{
+		lv_coord_t offset = cpu_min_y - lv_obj_get_y(ddlist_cpu);
+		lv_obj_set_y(label_cpu, lv_obj_get_y(label_cpu) + offset);
+		lv_obj_set_y(ddlist_cpu, cpu_min_y);
 	}
-	lv_ddlist_set_selected(ddlist_bpmp, bpmp_sel);
-	lv_obj_align(ddlist_bpmp, label_bpmp, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 1, 0);
-	lv_ddlist_set_action(ddlist_bpmp, _bpmp_clock_action);
 
-	_create_adv_hint(h2, label_bpmp,
-		"Ｈ 부팅 시 #C7EA46 BPMP 클럭#을 적용합니다.\n"
-		"#00DDFF 기본#: 589 MHz (Hyper)\n"
-		"#FFBA00 안내#: #FF8000 608 MHz#는 #FF3C28 불안정#할 수 있으므로 사용에 주의하세요.", LV_DPI / 2);
+	lv_ddlist_set_action(ddlist_cpu, _cpu_clock_action);
 
-	// Create Filebrowser container
-	line_sep = _create_adv_section(h2, label_sep, line_sep, SYMBOL_DIRECTORY"  Filebrowser", LV_DPI * 3);
-
-	lv_obj_t *btn_fbs = _create_adv_toggle(
-	h2, SYMBOL_SD" 파일 탐색기 #008EED    ON#",
-	_show_fb_action, !n_cfg.rcm_button);
-	lv_obj_align(btn_fbs, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, 35);
-
-	_create_adv_hint(h2, btn_fbs,
-		"Ｈ 부팅 시 #C7EA46 RCM# 버튼을 #C7EA46 파일 탐색기#로 변경합니다.\n"
-		"#FFBA00 안내#: #C7EA46 Mariko# 기기는 #FF8000 RCM# 버튼을 사용할 수 없으므로 #008EED ON#을 권장합니다.", LV_DPI / 3);*/
+	_create_adv_hint(h2, label_cpu,
+		"Ｈ #C7EA46 CPU 클럭#을 즉시 적용하며 다음 부팅에도 유지합니다.\n"
+		"#00DDFF 기본#: 1020 MHz\n"
+		"#FFBA00 안내#: 높은 클럭은 기기에 따라 #FF3C28 불안정#할 수 있습니다.", LV_DPI / 2);
 
 	lv_obj_align(h2, h1, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI / 2, 0);
 

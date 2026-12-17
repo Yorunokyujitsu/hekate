@@ -51,6 +51,8 @@ enum
 	TRAIN_MODE_ENABLE  = 1, // Training (default).
 };
 
+#define NYX_CPU_CLOCK_DEFAULT 1020
+
 typedef struct _nyx_config
 {
 	u32 theme_bg;
@@ -70,7 +72,7 @@ typedef struct _nyx_config
 	u32 jc_force_right;
 	u32 rcm_button;
 	u32 show_fps;
-	u32 bpmp_clock;
+	u32 cpu_clock;     // MHz.
 	u32 train_mode;
 	u32 bgm_volume;    // 0 - 100 %.
 	char bgm_path[256]; // Looped WAV file. Empty for none.
@@ -81,6 +83,7 @@ extern nyx_config n_cfg;
 
 void set_default_configuration();
 void set_nyx_default_configuration();
+u32 nyx_cpu_clock_validate(u32 mhz);
 int create_config_entry();
 int create_nyx_config_entry(bool force_unmount);
 

@@ -66,10 +66,27 @@ void set_nyx_default_configuration()
 	n_cfg.jc_force_right = 0;
 	n_cfg.rcm_button     = !h_cfg.rcm_patched ? 1 : 0;
 	n_cfg.show_fps       = 0;
-	n_cfg.bpmp_clock     = 0;
+	n_cfg.cpu_clock      = NYX_CPU_CLOCK_DEFAULT;
 	n_cfg.train_mode     = 0;
 	n_cfg.bgm_volume     = 30;
 	n_cfg.bgm_path[0]    = 0;
+}
+
+// A Mariko-only profile must not be loaded on an Erista unit.
+u32 nyx_cpu_clock_validate(u32 mhz)
+{
+	switch (mhz)
+	{
+	case 612:
+	case 1020:
+	case 1581:
+	case 1785:
+		return mhz;
+	case 1963:
+		return h_cfg.t210b01 ? mhz : NYX_CPU_CLOCK_DEFAULT;
+	default:
+		return NYX_CPU_CLOCK_DEFAULT;
+	}
 }
 
 int create_config_entry()
@@ -275,8 +292,8 @@ int create_nyx_config_entry(bool force_unmount)
 	itoa(n_cfg.show_fps, lbuf, 10);
 	f_puts(lbuf, &fp);
 
-	f_puts("\nbpmpclock=", &fp);
-	itoa(n_cfg.bpmp_clock, lbuf, 10);
+	f_puts("\ncpuclock=", &fp);
+	itoa(nyx_cpu_clock_validate(n_cfg.cpu_clock), lbuf, 10);
 	f_puts(lbuf, &fp);
 
 	if (h_cfg.t210b01)

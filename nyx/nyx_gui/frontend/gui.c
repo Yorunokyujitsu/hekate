@@ -55,6 +55,7 @@
 #include "gui_l4t_oc.h"
 #include "gui_bt_pair.h"
 #include "gui_bgm.h"
+#include "cpu0_dfll.h"
 #include <libs/lvgl/lv_draw/lv_draw_vbasic.h>
 //==========================
 
@@ -213,7 +214,7 @@ typedef struct _jc_lv_driver_t
 {
 	lv_indev_t *indev_jc;
 	lv_indev_t *indev_touch;
-// LV_INDEV_READ_PERIOD * JC_CAL_MAX_STEPS = 264 ms.
+// LV_INDEV_READ_PERIOD * JC_CAL_MAX_STEPS = 128 ms.
 #define JC_CAL_MAX_STEPS 8
 	u32 calibration_step;
 	u16 cx_max;
@@ -731,16 +732,16 @@ console:
 		if (jc_pad->lstick_x <= jc_drv_ctx.cx_max && jc_pad->lstick_x >= jc_drv_ctx.cx_min)
 			jc_drv_ctx.pos_x += 0;
 		else if (jc_pad->lstick_x > jc_drv_ctx.cx_max)
-			jc_drv_ctx.pos_x += ((jc_pad->lstick_x - jc_drv_ctx.cx_max) / 30);
+			jc_drv_ctx.pos_x += ((jc_pad->lstick_x - jc_drv_ctx.cx_max) / 60);
 		else
-			jc_drv_ctx.pos_x -= ((jc_drv_ctx.cx_min - jc_pad->lstick_x) / 30);
+			jc_drv_ctx.pos_x -= ((jc_drv_ctx.cx_min - jc_pad->lstick_x) / 60);
 
 		// Left stick Y.
 		if (jc_pad->lstick_y <= jc_drv_ctx.cy_max && jc_pad->lstick_y >= jc_drv_ctx.cy_min)
 			jc_drv_ctx.pos_y += 0;
 		else if (jc_pad->lstick_y > jc_drv_ctx.cy_max)
 		{
-			s16 val = (jc_pad->lstick_y - jc_drv_ctx.cy_max) / 30;
+			s16 val = (jc_pad->lstick_y - jc_drv_ctx.cy_max) / 60;
 			// Hoag has inverted Y axis.
 			if (jc_pad->sio_mode)
 				val *= -1;
@@ -748,7 +749,7 @@ console:
 		}
 		else
 		{
-			s16 val = (jc_drv_ctx.cy_min - jc_pad->lstick_y) / 30;
+			s16 val = (jc_drv_ctx.cy_min - jc_pad->lstick_y) / 60;
 			// Hoag has inverted Y axis.
 			if (jc_pad->sio_mode)
 				val *= -1;
@@ -761,16 +762,16 @@ console:
 		if (jc_pad->rstick_x <= jc_drv_ctx.cx_max && jc_pad->rstick_x >= jc_drv_ctx.cx_min)
 			jc_drv_ctx.pos_x += 0;
 		else if (jc_pad->rstick_x > jc_drv_ctx.cx_max)
-			jc_drv_ctx.pos_x += ((jc_pad->rstick_x - jc_drv_ctx.cx_max) / 30);
+			jc_drv_ctx.pos_x += ((jc_pad->rstick_x - jc_drv_ctx.cx_max) / 60);
 		else
-			jc_drv_ctx.pos_x -= ((jc_drv_ctx.cx_min - jc_pad->rstick_x) / 30);
+			jc_drv_ctx.pos_x -= ((jc_drv_ctx.cx_min - jc_pad->rstick_x) / 60);
 
 		// Right stick Y.
 		if (jc_pad->rstick_y <= jc_drv_ctx.cy_max && jc_pad->rstick_y >= jc_drv_ctx.cy_min)
 			jc_drv_ctx.pos_y += 0;
 		else if (jc_pad->rstick_y > jc_drv_ctx.cy_max)
 		{
-			s16 val = (jc_pad->rstick_y - jc_drv_ctx.cy_max) / 30;
+			s16 val = (jc_pad->rstick_y - jc_drv_ctx.cy_max) / 60;
 			// Hoag has inverted Y axis.
 			if (jc_pad->sio_mode)
 				val *= -1;
@@ -778,7 +779,7 @@ console:
 		}
 		else
 		{
-			s16 val = (jc_drv_ctx.cy_min - jc_pad->rstick_y) / 30;
+			s16 val = (jc_drv_ctx.cy_min - jc_pad->rstick_y) / 60;
 			// Hoag has inverted Y axis.
 			if (jc_pad->sio_mode)
 				val *= -1;
@@ -4827,13 +4828,7 @@ void reload_nyx(lv_obj_t *obj, bool force)
 	b_cfg->autoboot_list = 0;
 	b_cfg->extra_cfg = 0;
 
-	void (*main_ptr)() = (void *)nyx_str->hekate;
-
-	sd_end();
-
-	hw_deinit(false);
-
-	(*main_ptr)();
+	nyx_chainload((u32)nyx_str->hekate);
 }
 
 //===================================
@@ -4939,61 +4934,6 @@ static void _nyx_emmc_issues_warning(void *params)
 //==================================================================================
 //  ASAP: CFW/OFW/RCM boot, shutdown process - Updated hekate & nyx 6.5.2 & 1.9.2.
 //==================================================================================
-// Convert DRAM density to 0.5GB units.
-static u32 density_to_halfgb(u8 density)
-{
-	switch (density) {
-	case 2: return 1; // 512MB
-	case 4: return 2; // 1GB
-	case 6: return 4; // 2GB
-	default: return 0;
-	}
-}
-// Calculate RAM size per side.
-static u32 side_ram_halfgb(bool chip1)
-{
-	emc_mr_data_t ram_vendor  = sdram_read_mrx(MR5_MAN_ID);
-	emc_mr_data_t ram_rev0    = sdram_read_mrx(MR6_REV_ID1);
-	emc_mr_data_t ram_rev1    = sdram_read_mrx(MR7_REV_ID2);
-	emc_mr_data_t ram_density = sdram_read_mrx(MR8_DENSITY);
-
-	u32 channels = (EMC(EMC_FBIO_CFG7) >> 1) & 3;
-	channels = (channels & 1) + ((channels & 2) >> 1);
-
-	u32 actual_ranks =
-		(chip1
-		 ? (ram_vendor.chip1.rank0_ch0 == ram_vendor.chip1.rank1_ch0 &&
-			ram_vendor.chip1.rank0_ch1 == ram_vendor.chip1.rank1_ch1 &&
-			ram_rev0.chip1.rank0_ch0 == ram_rev0.chip1.rank1_ch0 &&
-			ram_rev0.chip1.rank0_ch1 == ram_rev0.chip1.rank1_ch1 &&
-			ram_rev1.chip1.rank0_ch0 == ram_rev1.chip1.rank1_ch0 &&
-			ram_rev1.chip1.rank0_ch1 == ram_rev1.chip1.rank1_ch1 &&
-			ram_density.chip1.rank0_ch0 == ram_density.chip1.rank1_ch0 &&
-			ram_density.chip1.rank0_ch1 == ram_density.chip1.rank1_ch1)
-		 : (ram_vendor.chip0.rank0_ch0 == ram_vendor.chip0.rank1_ch0 &&
-			ram_vendor.chip0.rank0_ch1 == ram_vendor.chip0.rank1_ch1 &&
-			ram_rev0.chip0.rank0_ch0 == ram_rev0.chip0.rank1_ch0 &&
-			ram_rev0.chip0.rank0_ch1 == ram_rev0.chip0.rank1_ch1 &&
-			ram_rev1.chip0.rank0_ch0 == ram_rev1.chip0.rank1_ch0 &&
-			ram_rev1.chip0.rank0_ch1 == ram_rev1.chip0.rank1_ch1 &&
-			ram_density.chip0.rank0_ch0 == ram_density.chip0.rank1_ch0 &&
-			ram_density.chip0.rank0_ch1 == ram_density.chip0.rank1_ch1))
-		? 2 : 1;
-
-	u8 density = chip1
-		? (ram_density.chip1.rank0_ch0 & 0x3C) >> 2
-		: (ram_density.chip0.rank0_ch0 & 0x3C) >> 2;
-
-	return actual_ranks * channels * density_to_halfgb(density);
-}
-// Check for a valid 8GB configuration.
-bool is_8gb_case(void)
-{
-	u32 left  = side_ram_halfgb(false);
-	u32 right = side_ram_halfgb(true);
-
-	return (left == right) && (left == 8);
-}
 // Check for current RAM mode.
 static bool is_current_ram_mode(void)
 {
@@ -5313,13 +5253,7 @@ static void _launch_hos(u8 autoboot, u8 autoboot_list)
 	b_cfg->autoboot = autoboot;
 	b_cfg->autoboot_list = autoboot_list;
 
-	void (*main_ptr)() = (void *)nyx_str->hekate;
-
-	sd_end();
-
-	hw_deinit(false);
-
-	(*main_ptr)();
+	nyx_chainload((u32)nyx_str->hekate);
 }
 // Erista AutoRCM ON setting > Direct stock boot.
 static void _launch_autorcm_hos(u8 autoboot, u8 autoboot_list)
@@ -5329,11 +5263,7 @@ static void _launch_autorcm_hos(u8 autoboot, u8 autoboot_list)
 	b_cfg->autoboot = autoboot;
 	b_cfg->autoboot_list = autoboot_list;
 
-	void (*main_ptr)() = (void *)nyx_str->hekate;
-
-	sd_end();
-	hw_deinit(false);
-	(*main_ptr)();
+	nyx_chainload((u32)nyx_str->hekate);
 }
 // Button action on DRAM mismatch.
 static lv_res_t _mbox_ofw_dram_action(lv_obj_t *btns, const char *txt)
@@ -6060,12 +5990,14 @@ static void _update_fps(void *params)
 }
 static void _update_clocks(void *params)
 {
-	u32 bpmp_khz = clock_get_dev_freq(CLK_PTO_SCLK);
-	u32 emc_khz  = clock_get_dev_freq(CLK_PTO_EMC);
+	cpu0_dfll_tick();
 
-	char label[48];
-	s_printf(label, "%4d.%d MHz\n%4d.%d MHz",
-		bpmp_khz / 1000, (bpmp_khz % 1000) / 100,
+	u32 cpu_khz = clock_get_dev_freq(CLK_PTO_CCLK_G_DIV2) * 2;
+	u32 emc_khz = clock_get_dev_freq(CLK_PTO_EMC);
+
+	char label[64];
+	s_printf(label, "%4d.%d MHz %4d mV\n%4d.%d MHz",
+		cpu_khz / 1000, (cpu_khz % 1000) / 100, cpu0_dfll_cpu_mv(),
 		emc_khz / 1000, (emc_khz % 1000) / 100);
 	lv_label_set_text(status_bar.clocks, label);
 	lv_obj_realign(status_bar.clocks);
@@ -7086,17 +7018,6 @@ static void _nyx_set_default_styles(lv_theme_t * th)
 	s_printf(text_color, "#%06X", (u32)(tmp_color.full & 0xFFFFFF));
 }
 
-lv_task_t *task_bpmp_clock;
-void first_time_bpmp_clock(void *param)
-{
-	// Remove task.
-	lv_task_del(task_bpmp_clock);
-
-	// Max clock seems fine. Save it.
-	n_cfg.bpmp_clock = 1;
-	create_nyx_config_entry(false);
-}
-
 //===============================
 //  ASAP: Hekate info = Credits
 //===============================
@@ -7267,27 +7188,30 @@ static void _nyx_main_menu(lv_theme_t * th)
 	lv_obj_set_hidden(btn_emuenabled, !ini_exists);
 	btn_emuenabled_obj = btn_emuenabled;
 
-	// Display BPMP and RAM clock.
+	// Display CPU and RAM clock.
 	lv_obj_t *btn_clocks = lv_btn_create(scr, NULL);
 	lv_btn_set_style(btn_clocks, LV_BTN_STYLE_REL, &btn_custom_rel);
 	lv_btn_set_style(btn_clocks, LV_BTN_STYLE_PR, &btn_custom_pr2);
 	lv_btn_set_action(btn_clocks, LV_BTN_ACTION_CLICK, _btn_advence_action);
-	lv_obj_set_size(btn_clocks, 172, 50);
+	lv_obj_set_size(btn_clocks, 252, 50);
 	lv_btn_set_layout(btn_clocks, LV_LAYOUT_OFF);
 	lv_obj_align(btn_clocks, NULL, LV_ALIGN_IN_BOTTOM_MID, 92, -5);
+	// Keep the added voltage readout clear of the footer buttons.
+	if (lv_obj_get_x(btn_clocks) + lv_obj_get_width(btn_clocks) > lv_obj_get_x(btn_toggle_emu) - 4)
+		lv_obj_set_x(btn_clocks, lv_obj_get_x(btn_toggle_emu) - lv_obj_get_width(btn_clocks) - 4);
 
 	lv_obj_t *clocks_label = lv_label_create(scr, NULL);
 	lv_obj_set_style(clocks_label, &monospace_text);
 	lv_obj_set_opa_scale_enable(clocks_label, true);
 	lv_obj_set_opa_scale(clocks_label, LV_OPA_30);
-	lv_label_set_text(clocks_label, "BPMP:\nRAM :");
+	lv_label_set_text(clocks_label, "CPU :\nRAM :");
 	lv_obj_align(clocks_label, btn_clocks, LV_ALIGN_IN_LEFT_MID, 11, 0);
 
 	lv_obj_t *lbl_clocks = lv_label_create(scr, NULL);
 	lv_obj_set_style(lbl_clocks, &monospace_text);
 	lv_obj_set_opa_scale_enable(lbl_clocks, true);
 	lv_obj_set_opa_scale(lbl_clocks, LV_OPA_30);
-	lv_label_set_text(lbl_clocks, "----.- MHz\n----.- MHz");
+	lv_label_set_text(lbl_clocks, "----.- MHz ---- mV\n----.- MHz");
 	lv_obj_align(lbl_clocks, clocks_label, LV_ALIGN_OUT_RIGHT_MID, 2, 0);
 	status_bar.clocks = lbl_clocks;
 
@@ -7337,8 +7261,7 @@ static void _nyx_main_menu(lv_theme_t * th)
 	lv_tabview_set_tab_act(tv, 0, false);
 
 	// Create tasks.
-	system_tasks.task.dram_periodic_comp = lv_task_create(minerva_periodic_training, EMC_PERIODIC_TRAIN_MS, LV_TASK_PRIO_HIGHEST, NULL);
-	lv_task_ready(system_tasks.task.dram_periodic_comp);
+	// Periodic DRAM training is handled by the BPMP host.
 
 	system_tasks.task.status_bar = lv_task_create(_update_status_bar, 2000, LV_TASK_PRIO_LOW, NULL);
 	lv_task_ready(system_tasks.task.status_bar);
@@ -7368,8 +7291,6 @@ static void _nyx_main_menu(lv_theme_t * th)
 		lv_task_once(task_run_clock);
 	}
 
-	if (!n_cfg.bpmp_clock)
-		task_bpmp_clock = lv_task_create(first_time_bpmp_clock, 10000, LV_TASK_PRIO_LOWEST, NULL);
 	
 	// ASAP: Main menu pinlock
 	/*if (n_cfg.pinlock > 0)
@@ -7639,29 +7560,12 @@ void nyx_load_and_run()
 	// Start the optional dock watcher only after all GUI/input initialization.
 	gui_tv_auto_configure();
 
-	// Gui loop.
-	if (h_cfg.t210b01)
+	// CPU0 runs the GUI while BPMP handles DRAM maintenance.
+	while (true)
 	{
-		// Minerva not supported on T210B01 yet. Slight power saving via spinlock.
-		while (true)
-		{
-			lv_task_handler();
-			gui_tv_service();
-			usleep(400);
-		}
-	}
-	else
-	{
-		// Alternate DRAM frequencies. Total stall < 1ms. Saves 300+ mW.
-		while (true)
-		{
-			minerva_change_freq(FREQ_1600);  // Takes 295 us.
-			lv_task_handler();
-			gui_tv_service();
-
-			minerva_change_freq(FREQ_800);   // Takes 80 us.
-			usleep(125); // Min 20us.
-		}
+		lv_task_handler();
+		gui_tv_service();
+		usleep(400);
 	}
 }
 
