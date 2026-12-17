@@ -4302,13 +4302,7 @@ lv_img_dsc_t *jpg_to_lvimg_obj(const char *path)
 //==================================
 const char *gui_pv_btn(gui_pv_btn_t type)
 {
-	static bool is_aula = false;
-	static bool inited = false;
-
-	if (!inited) {
-		is_aula = (fuse_read_hw_type() == FUSE_NX_HW_TYPE_AULA);
-		inited = true;
-	}
+	const bool is_aula = (fuse_read_hw_type() == FUSE_NX_HW_TYPE_AULA);
 
 	switch (type) {
 		case GUI_PV_BTN_0:
@@ -4328,25 +4322,23 @@ const char *gui_pv_btn(gui_pv_btn_t type)
 }
 const char *gui_pv_btn_pair(gui_pv_btn_t a, gui_pv_btn_t b)
 {
-	static bool is_aula = false;
-	static bool inited = false;
-	static char buf[16];
+	const bool is_aula = (fuse_read_hw_type() == FUSE_NX_HW_TYPE_AULA);
+	// Two recolored UTF-8 button labels can require up to 48 bytes plus NUL.
+	static char buf[64];
 
-	if (!inited) {
-		is_aula = (fuse_read_hw_type() == FUSE_NX_HW_TYPE_AULA);
-		inited = true;
-	}
-
-	if (is_aula) {
-		s_printf(buf, "%s%s", gui_pv_btn(a), gui_pv_btn(b));
-		return buf;
-	}
-
-	if ((a == GUI_PV_BTN_3 && b == GUI_PV_BTN_4) || (a == GUI_PV_BTN_4 && b == GUI_PV_BTN_3)) {
+	if (!is_aula && ((a == GUI_PV_BTN_3 && b == GUI_PV_BTN_4) || (a == GUI_PV_BTN_4 && b == GUI_PV_BTN_3)))
 		return "#EFEFEF Ⓧ##CCCCCC Ⓨ##EFEFEF Ⓩ#";
-	}
 
-	s_printf(buf, "%s%s", gui_pv_btn(a), gui_pv_btn(b));
+	const char *first = gui_pv_btn(a);
+	const char *second = gui_pv_btn(b);
+	size_t first_len = strlen(first);
+	size_t second_len = strlen(second);
+
+	if (first_len >= sizeof(buf) || second_len >= sizeof(buf) - first_len)
+		return "?";
+
+	memcpy(buf, first, first_len);
+	memcpy(buf + first_len, second, second_len + 1);
 
 	return buf;
 }
